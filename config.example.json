@@ -16,6 +16,11 @@
     ]
   },
   "usage_retention_days": 90,
+  "credit": {
+    "only_expiring": false,
+    "expiring_window": "168h",
+    "daily_limit": 0
+  },
   "upstream": {
     "timeout_seconds": 120,
     "keepalive_seconds": 15

@@ -35,6 +35,18 @@ type Config struct {
 		ErrCooldown string `json:"err_cooldown"`  // "10m"
 	} `json:"cooldown"`
 
+	// Credit 积分消耗策略（2026-12-12）。两项默认都关闭，保持旧行为。
+	Credit struct {
+		// OnlyExpiring 只从「临期」账号选号：账号最早到期的未用完积分包
+		// 落在 now..now+ExpiringWindow 内才算临期；未探测账号一律排除。
+		OnlyExpiring bool `json:"only_expiring"`
+		// ExpiringWindow 临期窗口（duration 字符串），默认 "168h" = 7 天。
+		ExpiringWindow string `json:"expiring_window"`
+		// DailyLimit 全局每日 SOLO 积分消耗上限（自然日，东八区）；0 = 不限。
+		// 计数来自流内 notify_usage 的扣费差额，跨重启持久化于 state.json。
+		DailyLimit int64 `json:"daily_limit"`
+	} `json:"credit"`
+
 	Schedule struct {
 		CheckinHour  int   `json:"checkin_hour"`  // 9
 		RefreshHours []int `json:"refresh_hours"` // [3]
@@ -70,6 +82,8 @@ type Config struct {
 	ErrCooldownDur time.Duration `json:"-"`
 	// RefreshSkewDur 由 schedule.refresh_skew 解析而来（token 预刷新窗口）。
 	RefreshSkewDur time.Duration `json:"-"`
+	// ExpiringWindowDur 由 credit.expiring_window 解析而来（临期判定窗口）。
+	ExpiringWindowDur time.Duration `json:"-"`
 }
 
 // Default 返回默认配置。
@@ -91,6 +105,9 @@ func Default() *Config {
 	c.Cooldown.SoftRate = "60s"
 	c.Cooldown.ErrThresh = 3
 	c.Cooldown.ErrCooldown = "10m"
+	c.Credit.OnlyExpiring = false
+	c.Credit.ExpiringWindow = "168h" // 默认最近 7 天内过期
+	c.Credit.DailyLimit = 0          // 默认不限
 	c.Schedule.CheckinHour = 9
 	c.Schedule.RefreshHours = []int{3}
 	c.Schedule.RefreshSkew = "72h"
@@ -173,6 +190,20 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("TW2A_ERR_COOLDOWN"); v != "" {
 		c.Cooldown.ErrCooldown = v
 	}
+	if v := os.Getenv("TW2A_ONLY_EXPIRING"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err == nil {
+			c.Credit.OnlyExpiring = b
+		}
+	}
+	if v := os.Getenv("TW2A_EXPIRING_WINDOW"); v != "" {
+		c.Credit.ExpiringWindow = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("TW2A_DAILY_LIMIT"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			c.Credit.DailyLimit = n
+		}
+	}
 	if v := os.Getenv("TW2A_CHECKIN_HOUR"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.Schedule.CheckinHour = n
@@ -218,6 +249,19 @@ func (c *Config) normalize() error {
 	}
 	if c.RefreshSkewDur <= 0 {
 		c.RefreshSkewDur = 72 * time.Hour
+	}
+	// expiring_window：合法正值直接用；留空/非法/非正数回落默认 168h（7 天），
+	// 与 refresh_skew 同纪律——配置笔误不该让服务起不来。
+	if s := strings.TrimSpace(c.Credit.ExpiringWindow); s != "" {
+		if d, derr := time.ParseDuration(s); derr == nil && d > 0 {
+			c.ExpiringWindowDur = d
+		}
+	}
+	if c.ExpiringWindowDur <= 0 {
+		c.ExpiringWindowDur = 168 * time.Hour
+	}
+	if c.Credit.DailyLimit < 0 {
+		c.Credit.DailyLimit = 0
 	}
 	if c.Cooldown.ErrThresh <= 0 {
 		c.Cooldown.ErrThresh = 3

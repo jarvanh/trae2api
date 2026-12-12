@@ -34,6 +34,12 @@ func main() {
 	log.Printf("loaded %d account(s) from %s", len(auths), cfg.AuthDir)
 
 	p := pool.New(cfg.StateFile)
+	// 积分消耗策略：临期过滤 + 每日用量闸（默认均关闭）。
+	p.SetCreditPolicy(cfg.Credit.OnlyExpiring, cfg.ExpiringWindowDur, cfg.Credit.DailyLimit)
+	if cfg.Credit.OnlyExpiring || cfg.Credit.DailyLimit > 0 {
+		log.Printf("[credit] only_expiring=%v window=%v daily_limit=%d",
+			cfg.Credit.OnlyExpiring, cfg.ExpiringWindowDur, cfg.Credit.DailyLimit)
+	}
 	p.SyncToDir(auths) // 对齐：剔除 state.json 中已删除 auth 文件的幽灵账号
 
 	up := upstream.New()

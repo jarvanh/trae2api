@@ -188,6 +188,9 @@ type stateEntry struct {
 // stateFile 持久化格式。
 type stateFile struct {
 	Accounts map[string]stateEntry `json:"accounts"`
+	// 每日 SOLO 积分消耗闸（credit.daily_limit）的运行态，跨重启不丢失。
+	DailyDate string `json:"daily_date,omitempty"`
+	DailyUsed int64  `json:"daily_used,omitempty"`
 }
 
 // Pool 账号池。
@@ -197,6 +200,54 @@ type Pool struct {
 	stateFp     string
 	affinity    map[string]affinityEntry
 	affinityTTL time.Duration
+
+	// 积分消耗策略（0 值 = 关闭过滤，保持旧行为）。
+	// expiringWindow <= 0 时临期过滤跳过（不把账号误判为临期）。
+	onlyExpiring   bool
+	expiringWindow time.Duration
+	dailyLimit     int64
+	dailyUsed      int64
+	dailyDate      string // 东八区自然日 "YYYY-MM-DD"
+}
+
+// SetCreditPolicy 配置积分消耗策略。必须在服务启动时、接收请求前调用。
+// onlyExpiring=true 时选号只认「最早到期包在 now..now+expiringWindow 内」的账号。
+// dailyLimit>0 时全局每日 SOLO 积分消耗达上限即拒请求。
+func (p *Pool) SetCreditPolicy(onlyExpiring bool, expiringWindow time.Duration, dailyLimit int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onlyExpiring = onlyExpiring
+	p.expiringWindow = expiringWindow
+	p.dailyLimit = dailyLimit
+}
+
+// chinaDay 东八区自然日键（每日额度按北京时间零点重置）。
+func chinaDay(t time.Time) string {
+	return t.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+}
+
+// dailyCheckLocked 每日额度刷新与判定（持锁）。返回 true = 还有额度。
+func (p *Pool) dailyCheckLocked(now time.Time) bool {
+	if p.dailyLimit <= 0 {
+		return true
+	}
+	day := chinaDay(now)
+	if p.dailyDate != day {
+		p.dailyDate = day
+		p.dailyUsed = 0
+	}
+	return p.dailyUsed < p.dailyLimit
+}
+
+// DailyUsage 返回当日已消耗积分与上限（上限 0 = 不限）。
+func (p *Pool) DailyUsage() (used, limit int64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	if p.dailyLimit > 0 && p.dailyDate != chinaDay(now) {
+		return 0, p.dailyLimit
+	}
+	return p.dailyUsed, p.dailyLimit
 }
 
 type affinityEntry struct {
@@ -335,14 +386,18 @@ func (p *Pool) Pick() *auth.Auth {
 //
 // model 为空 = 不限制；账号 models==nil = 尚未探测，按「可服务」处理。
 // 这条兜底很关键：能力数据缺失时宁可不限制，也不能让整池凭空 503。
-func servesLocked(e *entry, model string, now time.Time) bool {
-	return servesTierLocked(e, model, false, now)
+func (p *Pool) servesLocked(e *entry, model string, now time.Time) bool {
+	return p.servesTierLocked(e, model, false, now)
 }
 
 // servesTierLocked servesLocked 的档位扩展：wantMax 时额外要求账号具备该模型
 // __max 权益（maxModels==nil 未探测 → 保守放行，与 models 缺失同一纪律）。
-func servesTierLocked(e *entry, model string, wantMax bool, now time.Time) bool {
+// 同时叠加「只使用临期积分」过滤（仅 SOLO 选号路径，Work 通道不走这里）。
+func (p *Pool) servesTierLocked(e *entry, model string, wantMax bool, now time.Time) bool {
 	if !e.healthy(now) {
+		return false
+	}
+	if !p.creditAllowedLocked(e, now) {
 		return false
 	}
 	if model != "" && e.models != nil && !e.models[model] {
@@ -360,6 +415,20 @@ func servesTierLocked(e *entry, model string, wantMax bool, now time.Time) bool 
 		}
 	}
 	return true
+}
+
+// creditAllowedLocked 临期过滤：开启后只放行最早到期积分包落在
+// [now, now+expiringWindow] 内的账号；未探测（0）或已过期包不算临期。
+// 未开启时全部放行。调用方持 p.mu（RLock 或 Lock）。
+func (p *Pool) creditAllowedLocked(e *entry, now time.Time) bool {
+	if !p.onlyExpiring || p.expiringWindow <= 0 {
+		return true
+	}
+	exp := e.nearestExpire
+	if exp <= 0 {
+		return false
+	}
+	return exp >= now.Unix() && exp <= now.Add(p.expiringWindow).Unix()
 }
 
 // maxBlockedFor 同 blockedFor，作用于 __max 档拉黑表。独立于 1005 门禁表：
@@ -598,7 +667,7 @@ func (p *Pool) bestByRuleLocked(tried map[string]bool, now time.Time, model stri
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if !servesTierLocked(e, model, wantMax, now) {
+		if !p.servesTierLocked(e, model, wantMax, now) {
 			continue
 		}
 		if best == nil || betterEntry(e, best, uid, bestUID) {
@@ -630,6 +699,10 @@ func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
+	// 每日额度已耗尽：直接返回无可用账号。
+	if !p.dailyCheckLocked(now) {
+		return nil
+	}
 	var best *entry
 	var bestUID string
 	for uid, e := range p.byUID {
@@ -637,6 +710,9 @@ func (p *Pool) PickExcluding(tried map[string]bool) *auth.Auth {
 			continue
 		}
 		if !e.healthy(now) {
+			continue
+		}
+		if !p.creditAllowedLocked(e, now) {
 			continue
 		}
 		if best == nil || betterEntry(e, best, uid, bestUID) {
@@ -666,7 +742,7 @@ func (p *Pool) pickBestCandidateLocked(tried map[string]bool, now time.Time, mod
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if !servesTierLocked(e, model, wantMax, now) {
+		if !p.servesTierLocked(e, model, wantMax, now) {
 			continue
 		}
 		ces = append(ces, uidEntry{uid: uid, e: e})
@@ -732,12 +808,16 @@ func (p *Pool) pickAffinity(sessionKey string, tried map[string]bool, model stri
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	// 每日额度耗尽：整个选号路径直接返回 nil（请求层据此返回 503）。
+	if !p.dailyCheckLocked(now) {
+		return nil
+	}
 
 	// 1. 若提供了 sessionKey，优先复用健康的已有绑定账号
 	if sessionKey != "" {
 		if aff, ok := p.affinity[sessionKey]; ok {
 			if tried == nil || !tried[aff.uid] {
-				if e, exists := p.byUID[aff.uid]; exists && servesTierLocked(e, model, wantMax, now) {
+				if e, exists := p.byUID[aff.uid]; exists && p.servesTierLocked(e, model, wantMax, now) {
 					// 临期压制：若存在明显更早到期的健康账号，放弃粘性改绑。
 					// 只按到期时间判定，不掺积分/UID —— 规则①优先于缓存收益。
 					if best := p.bestByRuleLocked(tried, now, model, wantMax); expirePressure(best, e) {
@@ -994,6 +1074,16 @@ func (p *Pool) ApplyUsageRemain(uid string, remain float64) {
 	if delta < 0 {
 		delta = 0 // 涨额（签到/加包）不在此处理，交探测轮全量同步
 	}
+	// 每日额度累计（只计实际消耗，仅当限额开启）。
+	// 跨重启持久化：state.json 里存当日日期 + 已用积分。
+	if p.dailyLimit > 0 && delta > 0 {
+		today := chinaDay(time.Now())
+		if p.dailyDate != today {
+			p.dailyDate = today
+			p.dailyUsed = 0
+		}
+		p.dailyUsed += delta
+	}
 	if len(e.packs) > 0 && delta > 0 {
 		ps := make([]PackState, len(e.packs))
 		copy(ps, e.packs)
@@ -1181,6 +1271,8 @@ func (p *Pool) load() {
 	if json.Unmarshal(raw, &sf) != nil {
 		return
 	}
+	p.dailyDate = sf.DailyDate
+	p.dailyUsed = sf.DailyUsed
 	for uid, s := range sf.Accounts {
 		enabled := true // 旧文件无 enabled 字段 → 默认启用，向后兼容
 		if s.Enabled != nil {
@@ -1214,6 +1306,8 @@ func (p *Pool) saveLocked() {
 		return
 	}
 	sf := stateFile{Accounts: map[string]stateEntry{}}
+	sf.DailyDate = p.dailyDate
+	sf.DailyUsed = p.dailyUsed
 	for uid, e := range p.byUID {
 		se := stateEntry{
 			Credits:           e.credits,
